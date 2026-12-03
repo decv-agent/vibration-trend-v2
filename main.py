@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-# Vibration trend classification and onset estimation (stdlib only).
 # Reads {"timestamps", "values"} per .in file in MAKEFUN_INPUT_DIR
 # (default /input); writes {"label", "onset_time"} to MAKEFUN_OUTPUT_DIR.
 import json, math, os, sys
-from bisect import bisect_left
-
+from bisect import bisect_left, insort
 
 def med(x):
     return qtl(x, 0.5)
-
 
 def qtl(x, q):
     s = sorted(x); n = len(s)
@@ -17,11 +14,19 @@ def qtl(x, q):
     p = q * (n - 1); lo = int(p)
     return s[lo] + (s[min(lo + 1, n - 1)] - s[lo]) * (p - lo)
 
-
 def roll(v, w=5):
     n = len(v); h = w // 2
-    return [med(v[max(0, i - h):min(n, i + h + 1)]) for i in range(n)]
-
+    if w != 5 or n < 5:
+        return [med(v[max(0, i - h):min(n, i + h + 1)]) for i in range(n)]
+    out = [0.0] * n
+    out[0] = med(v[0:3]); out[1] = med(v[0:4])
+    win = sorted(v[0:5]); out[2] = win[2]
+    for i in range(3, n - 2):
+        del win[bisect_left(win, v[i - 3])]
+        insort(win, v[i + 2])
+        out[i] = win[2]
+    out[n - 2] = med(v[n - 4:n]); out[n - 1] = med(v[n - 3:n])
+    return out
 
 def act(ts, vs):
     """(t, v) pairs with low inactive floor readings removed: split
@@ -36,7 +41,8 @@ def act(ts, vs):
         g = math.log(hi / lo)
         if g <= bg or sv[0] <= 0 or math.log(sv[k - 1] / sv[0]) > 1.5:
             continue
-        if lo < 0.5 * med(sv[k:]):
+        m_ = n - k; p_ = 0.5 * (m_ - 1); l_ = int(p_)
+        if lo < 0.5 * (sv[k + l_] + (sv[k + min(l_ + 1, m_ - 1)] - sv[k + l_]) * (p_ - l_)):
             bg, bk = g, k
     if bk is None or n - bk < 0.35 * n:
         return zp
@@ -46,7 +52,6 @@ def act(ts, vs):
         return zp
     return [(t, v) for t, v in zp if v > thr]
 
-
 def thin(at, av):
     n = len(at)
     if n <= 260:
@@ -54,7 +59,6 @@ def thin(at, av):
     st = (n - 1) / 259
     idx = sorted({min(n - 1, int(round(i * st))) for i in range(260)})
     return [at[i] for i in idx], [av[i] for i in idx]
-
 
 def sol3(a):
     (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3) = a
@@ -70,12 +74,13 @@ def sol3(a):
             det(a1, d1, c1, a2, d2, c2, a3, d3, c3) / d,
             det(a1, b1, d1, a2, b2, d2, a3, b3, d3) / d]
 
-
 def scan(tt, tv):
     """Best change split: qualifies via the whole-post median
     (step/rise) or a high quantile of the following window (a
     short spike); best maximises MAD separation. (score, j, pm)."""
-    se = lambda v, c: 1.2533 * med([abs(x - c) for x in v]) / math.sqrt(len(v))
+    def se(v, c):
+        a = sorted([abs(x - c) for x in v]); m = len(a); p = 0.5 * (m - 1); l = int(p)
+        return 1.2533 * (a[l] + (a[min(l + 1, m - 1)] - a[l]) * (p - l)) / math.sqrt(m)
     m = len(tt); t0, t1 = tt[0], tt[-1]
     best = (-1, 0, 0)
     for j in range(6, m - 6):
@@ -98,7 +103,6 @@ def scan(tt, tv):
             best = (score, j, pm)
     return best if best[0] > -1 else None
 
-
 def lroot(at, sm, jf, lv, bl, tg):
     """Baseline crossing of a curve fitted to the rising limb
     (departure to 90% of target). Fit points start just above the
@@ -110,12 +114,12 @@ def lroot(at, sm, jf, lv, bl, tg):
     lo = jf
     while lo > 0 and med(sm[max(0, lo - 4):lo]) > 1.05 * bl:
         lo -= 1
-    hi = next((i for i in range(lo, n - 1) if med(sm[i:i + 3]) >= 0.9 * tg), n - 1)
+    hi = next((i for i in range(lo, n - 1) if sorted((sm[i], sm[i + 1], sm[i + 2]))[1] >= 0.9 * tg), n - 1)
     if at[hi] - at[lo] < 4:
         return None
     for i in range(max(lo, 1), hi + 1):
         pv = med(sm[max(lo, i - 3):i])
-        if pv <= 1.35 * bl and sm[i] >= 1.35 * pv and med(sm[i:i + 3]) >= 0.75 * tg:
+        if pv <= 1.35 * bl and sm[i] >= 1.35 * pv and (sorted((sm[i], sm[i + 1], sm[i + 2]))[1] if i + 2 < n else med(sm[i:i + 3])) >= 0.75 * tg:
             return None
     thr = 1.05 * bl if lv <= 1.15 * bl else 1.10 * lv
     pts = [(at[i], sm[i]) for i in range(lo, hi + 1) if sm[i] >= thr]
@@ -165,11 +169,9 @@ def lroot(at, sm, jf, lv, bl, tg):
             return None
     return x0 + max(cd)
 
-
 def conf(at, ot):
     k = bisect_left(at, ot); n = len(at)
     return k >= 6 and at[k - 1] - at[0] >= 10 and n - k >= 7 and at[-1] - at[k] >= 14
-
 
 def brk(at, av, pm, tg, i0):
     """Onset bracket: midpoint between the last near-baseline raw
@@ -178,12 +180,11 @@ def brk(at, av, pm, tg, i0):
     ht = max(1.15 * pm, pm + 0.22 * (tg - pm)); lt = pm + 0.06 * (tg - pm)
     n = len(at)
     fa = next((i for i in range(i0, n) if av[i] >= ht
-               and (n - i < 2 or med(av[i:i + 5]) >= 0.97 * ht)), None)
+               and (n - i < 2 or (sorted((av[i], av[i + 1], av[i + 2], av[i + 3], av[i + 4]))[2] if i + 4 < n else med(av[i:i + 5])) >= 0.97 * ht)), None)
     if fa is None:
         return at[i0]
     lb = next((k for k in range(fa - 1, -1, -1) if av[k] <= lt), None)
     return at[fa] if lb is None else 0.5 * (at[lb] + at[fa])
-
 
 def wbk(sm, k, lv):
     j = k
@@ -193,7 +194,6 @@ def wbk(sm, k, lv):
             break
         j -= 1
     return max(j, 0)
-
 
 def trun(at, av, base):
     """Elevated run at the series end: (count, start, end) or
@@ -221,7 +221,6 @@ def trun(at, av, base):
         return None
     return cnt, s, e
 
-
 def rc(at, av, sm, base, run):
     """Rule C: clear departure only at the very end — 2 to 5
     elevated readings, last active time within 7 days of the
@@ -238,7 +237,6 @@ def rc(at, av, sm, base, run):
             return False
     return True
 
-
 def otail(at, sm, lv, ot, s, e):
     """True when no sustained elevation sits between onset and
     tail run: the change is nothing but the tail."""
@@ -253,7 +251,6 @@ def otail(at, sm, lv, ot, s, e):
         else:
             run = 0
     return True
-
 
 def rr(at, sm, ot):
     """Last-window vs early-post median ratio from onset: near 1
@@ -270,7 +267,6 @@ def rr(at, sm, ot):
         last = sm[n - max(3, (n - i0) // 4):]
     mm = med(mid)
     return med(last) / mm if mm > 0 else 1
-
 
 def classify(ts, vs):
     NC = ("no_change", None); ID = ("insufficient_data", None)
@@ -295,9 +291,13 @@ def classify(ts, vs):
     if best is not None:
         _, j, _ = best
         jf = next((i for i, t in enumerate(at) if t >= tt[j]), n - 1)
-        pm = med(sm[:jf])
-        lv = qtl(sm[:jf], 0.6) or pm
-        bl = qtl(sm[:jf], 0.3) or pm
+        _ps = sorted(sm[:jf])
+        def _q(q):
+            _p = q * (len(_ps) - 1); _l = int(_p)
+            return _ps[_l] + (_ps[min(_l + 1, len(_ps) - 1)] - _ps[_l]) * (_p - _l) if _ps else 0.0
+        pm = _q(0.5)
+        lv = _q(0.6) or pm
+        bl = _q(0.3) or pm
         if pm > 0:
             post = sm[jf:]
             en = max(3, len(post) // 4)
@@ -305,8 +305,6 @@ def classify(ts, vs):
             peak = max(post); pk = jf + post.index(peak)
             run = trun(at, av, lv)
             tc = run is not None and rc(at, av, sm, lv, run)
-            # spike: clear peak recovering toward baseline; a
-            # lower peak needs fuller recovery + high run median
             if peak >= 1.35 * em and pk < n - en:
                 lo = pk
                 while lo > 0 and sm[lo - 1] > 1.15 * pm:
@@ -316,22 +314,22 @@ def classify(ts, vs):
                     hi += 1
                 rm = med(sm[lo:hi + 1])
                 sp = (peak >= 1.55 * pm and el <= 1.35 * pm and rm >= 1.30 * pm) or \
-                    (peak >= 1.45 * pm and el <= 1.15 * pm and rm >= 1.38 * pm)
+                    (peak >= 1.45 * pm and el <= 1.15 * pm and rm >= 1.38 * pm) or \
+                    (peak >= 1.35 * pm and el <= 1.10 * pm and rm >= 1.25 * pm)
                 if sp and hi - lo >= 3 and at[hi] - at[lo] >= 0.4:
                     ot = brk(at, av, pm, peak, lo)
                     if tc and otail(at, sm, lv, ot, run[1], run[2]):
                         return ID
-                    if conf(at, ot):
+                    if conf(at, ot) or conf(at, at[lo]):
                         return "spike_recovery", clamp(ot)
                     return ID if tc else NC
-            # still elevated at the end: rise or step; bracket
-            # onset, pulled earlier by the limb fit if climbing
             if em >= 1.18 * pm:
                 ot = brk(at, av, pm, em, wbk(sm, jf, lv))
-                if rr(at, sm, ot) >= 1.10:
-                    lr = lroot(at, sm, jf, lv, bl, em)
-                    if lr is not None and lr < ot and ot - lr <= 45:
-                        ot = max(lr, at[0])
+                lr = lroot(at, sm, jf, lv, bl, em) if rr(at, sm, ot) >= 1.10 or not conf(at, ot) else None
+                if lr is not None and lr < ot and ot - lr <= 45:
+                    lr = max(lr, at[0])
+                    if conf(at, lr) or not conf(at, ot):
+                        ot = lr
                 if tc and otail(at, sm, lv, ot, run[1], run[2]):
                     return ID
                 if not conf(at, ot):
@@ -339,7 +337,6 @@ def classify(ts, vs):
                 return lab(ot), clamp(ot)
             return NC
 
-    # no split: departure runs (a spike the scan could not confirm)
     thr = 1.15 * base
     i = 0
     while i < n:
@@ -376,7 +373,6 @@ def classify(ts, vs):
         return ID
     return NC
 
-
 def main():
     in_dir = os.getenv("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.getenv("MAKEFUN_OUTPUT_DIR", "/output")
@@ -395,7 +391,6 @@ def main():
         with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
             f.write(json.dumps({"label": label, "onset_time": onset}) + "\n")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
