@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # Reads {"timestamps", "values"} per .in file in MAKEFUN_INPUT_DIR
 # (default /input); writes {"label", "onset_time"} to MAKEFUN_OUTPUT_DIR.
+# v4: shape-aware model onset (mroot), bracket quantile 0.25,
+# confirmation-margin rescue, tail rule judged against bl.
 import json, math, os, sys
 from bisect import bisect_left, insort
 
@@ -119,7 +121,7 @@ def lroot(at, sm, jf, lv, bl, tg):
         return None
     for i in range(max(lo, 1), hi + 1):
         pv = med(sm[max(lo, i - 3):i])
-        if pv <= 1.35 * bl and sm[i] >= 1.35 * pv and (sorted((sm[i], sm[i + 1], sm[i + 2]))[1] if i + 2 < n else med(sm[i:i + 3])) >= 0.75 * tg:
+        if 0 < pv <= 1.35 * bl and sm[i] >= 1.35 * pv and (sorted((sm[i], sm[i + 1], sm[i + 2]))[1] if i + 2 < n else med(sm[i:i + 3])) >= 0.75 * tg:
             return None
     thr = 1.05 * bl if lv <= 1.15 * bl else 1.10 * lv
     pts = [(at[i], sm[i]) for i in range(lo, hi + 1) if sm[i] >= thr]
@@ -169,11 +171,179 @@ def lroot(at, sm, jf, lv, bl, tg):
             return None
     return x0 + max(cd)
 
+def _solve(A, b):
+    k = len(b)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(k):
+        p = max(range(c, k), key=lambda r: abs(M[r][c]))
+        if abs(M[p][c]) < 1e-12:
+            return None
+        M[c], M[p] = M[p], M[c]
+        for r in range(k):
+            if r != c:
+                f = M[r][c] / M[c][c]
+                for cc in range(c, k + 1):
+                    M[r][cc] -= f * M[c][cc]
+    return [M[i][k] / M[i][i] for i in range(k)]
+
+def mroot(at, sm, jf, lv, bl, tg, otb, o_alt=None):
+    """Shape-aware model onset: robust fit of B + A*g((t-o)/P) over the
+    pre+rising segment for g in {sqrt, lin, x^1.5, x^2, two-slope};
+    returns the onset o minimising mean absolute residual. None for a
+    step-like jump or a poor fit."""
+    n = len(at)
+    lo = jf
+    while lo > 0 and med(sm[max(0, lo - 4):lo]) > 1.05 * bl:
+        lo -= 1
+    hi = next((i for i in range(lo, n - 1) if sorted((sm[i], sm[i + 1], sm[i + 2]))[1] >= 0.9 * tg), n - 1)
+    if at[hi] - at[lo] < 4:
+        return None
+    for i in range(max(lo, 1), hi + 1):
+        pv = med(sm[max(lo, i - 3):i])
+        if 0 < pv <= 1.35 * bl and sm[i] >= 1.35 * pv and (sorted((sm[i], sm[i + 1], sm[i + 2]))[1] if i + 2 < n else med(sm[i:i + 3])) >= 0.75 * tg:
+            return None
+    i0 = max(0, lo - 10)
+    idx = list(range(i0, n))
+    if len(idx) > 220:
+        st = (len(idx) - 1) / 219
+        idx = [i0 + min(len(idx) - 1, int(round(k * st))) for k in range(220)]
+        idx = sorted(set(idx))
+    ts_ = [at[i] for i in idx]; ys = [sm[i] for i in idx]
+    if len(ts_) < 12:
+        return None
+    t_end = at[-1]
+    o_lo = max(at[i0], otb - 50.0); o_hi = otb + 12.0
+    if o_hi - o_lo < 1:
+        return None
+
+    def fit(o, fam):
+        P = t_end - o
+        if P < 7:
+            return None
+        if fam == 4:
+            r1 = []; r2 = []
+            for t in ts_:
+                x = (t - o) / P
+                if x < 0.0:
+                    x = 0.0
+                r1.append(x if x < 0.5 else 0.5)
+                r2.append(x - 0.5 if x > 0.5 else 0.0)
+            w = [1.0] * len(ts_)
+            coef = None
+            for _ in range(2):
+                s00 = s01 = s02 = s11 = s12 = s22 = b0 = b1 = b2 = 0.0
+                for a, c, y, wi in zip(r1, r2, ys, w):
+                    s00 += wi; s01 += wi * a; s02 += wi * c
+                    s11 += wi * a * a; s12 += wi * a * c; s22 += wi * c * c
+                    b0 += wi * y; b1 += wi * a * y; b2 += wi * c * y
+                coef = _solve([[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]], [b0, b1, b2])
+                if coef is None:
+                    return None
+                c0, c1, c2 = coef
+                res = [y - c0 - c1 * a - c2 * c for a, c, y in zip(r1, r2, ys)]
+                sc = med([abs(x) for x in res]) or 1e-9
+                w = [1.0 / (1.0 + abs(x) / (3 * sc)) for x in res]
+            c0, c1, c2 = coef
+            return sum(abs(y - c0 - c1 * a - c2 * c) for a, c, y in zip(r1, r2, ys)) / len(ys), coef
+        g = []
+        if fam == 0:
+            for t in ts_:
+                x = (t - o) / P
+                g.append(math.sqrt(x) if x > 0.0 else 0.0)
+        elif fam == 1:
+            for t in ts_:
+                x = (t - o) / P
+                g.append(x if x > 0.0 else 0.0)
+        elif fam == 2:
+            for t in ts_:
+                x = (t - o) / P
+                g.append(x * math.sqrt(x) if x > 0.0 else 0.0)
+        else:
+            for t in ts_:
+                x = (t - o) / P
+                g.append(x * x if x > 0.0 else 0.0)
+        w = [1.0] * len(ts_)
+        coef = None
+        for _ in range(2):
+            s00 = s01 = s11 = b0 = b1 = 0.0
+            for a, y, wi in zip(g, ys, w):
+                s00 += wi; s01 += wi * a; s11 += wi * a * a
+                b0 += wi * y; b1 += wi * a * y
+            coef = _solve([[s00, s01], [s01, s11]], [b0, b1])
+            if coef is None:
+                return None
+            c0, c1 = coef
+            res = [y - c0 - c1 * a for a, y in zip(g, ys)]
+            sc = med([abs(x) for x in res]) or 1e-9
+            w = [1.0 / (1.0 + abs(x) / (3 * sc)) for x in res]
+        c0, c1 = coef
+        return sum(abs(y - c0 - c1 * a) for a, y in zip(g, ys)) / len(ys), coef
+
+    step = max(0.5, (o_hi - o_lo) / 44)
+    best = None
+    o = o_lo
+    while o <= o_hi + 1e-9:
+        for fam in range(5):
+            r = fit(o, fam)
+            if r is not None and (best is None or r[0] < best[0]):
+                best = (r[0], o, fam, r[1])
+        o += step
+    if best is None:
+        return None
+    o0, fam0 = best[1], best[2]
+    for d in (-3, -2, -1, 1, 2, 3):
+        o = o0 + d * step / 4
+        if o_lo <= o <= o_hi:
+            r = fit(o, fam0)
+            if r is not None and r[0] < best[0]:
+                best = (r[0], o, fam0, r[1])
+    sc, o, fam, coef = best
+    B = coef[0]
+    if B <= 0 or sc > 0.12 * tg:
+        return None
+    if fam < 4:
+        if coef[1] <= 0 or B + coef[1] < 1.15 * B:
+            return None
+    elif B + 0.5 * coef[1] + 0.5 * coef[2] < 1.15 * B or coef[1] + coef[2] <= 0:
+        return None
+    sc_alt = None
+    if o_alt is not None and o_lo <= o_alt <= o_hi:
+        for fam2 in range(5):
+            r = fit(o_alt, fam2)
+            if r is not None and (sc_alt is None or r[0] < sc_alt):
+                sc_alt = r[0]
+    sc_ot = None
+    for fam2 in range(5):
+        r = fit(otb, fam2)
+        if r is not None and (sc_ot is None or r[0] < sc_ot):
+            sc_ot = r[0]
+    return o, sc, sc_alt, sc_ot
+
 def conf(at, ot):
     k = bisect_left(at, ot); n = len(at)
     return k >= 6 and at[k - 1] - at[0] >= 10 and n - k >= 7 and at[-1] - at[k] >= 14
 
-def brk(at, av, pm, tg, i0):
+def conf_rescue(at, ot, win=25.0):
+    """Nearest confirmable onset to ot: conf depends only on the
+    split index k, so search splits whose interval lies within win
+    days of ot and pick the closest, breaking ties by day-slack."""
+    n = len(at)
+    best = None
+    for k in range(6, n - 6):
+        if at[k - 1] - at[0] < 10 or at[-1] - at[k] < 14:
+            continue
+        lo_t, hi_t = at[k - 1], at[k]
+        cand = min(max(ot, lo_t + 1e-6), hi_t)
+        dist = abs(cand - ot)
+        if dist > win:
+            continue
+        slack = min(at[k - 1] - at[0] - 10, at[-1] - at[k] - 14)
+        key = (dist, -slack)
+        if best is None or key < best[0]:
+            best = (key, cand)
+    return None if best is None else best[1]
+
+def brk(at, av, pm, tg, i0, q=0.5):
     """Onset bracket: midpoint between the last near-baseline raw
     reading and the first clearly departed one whose successors
     stay departed. Thresholds scale with departure size."""
@@ -184,7 +354,7 @@ def brk(at, av, pm, tg, i0):
     if fa is None:
         return at[i0]
     lb = next((k for k in range(fa - 1, -1, -1) if av[k] <= lt), None)
-    return at[fa] if lb is None else 0.5 * (at[lb] + at[fa])
+    return at[fa] if lb is None else at[lb] + q * (at[fa] - at[lb])
 
 def wbk(sm, k, lv):
     j = k
@@ -320,17 +490,39 @@ def classify(ts, vs):
                     ot = brk(at, av, pm, peak, lo)
                     if tc and otail(at, sm, lv, ot, run[1], run[2]):
                         return ID
+                    if not (conf(at, ot) or conf(at, at[lo])):
+                        rs = conf_rescue(at, ot)
+                        if rs is not None:
+                            ot = rs
                     if conf(at, ot) or conf(at, at[lo]):
                         return "spike_recovery", clamp(ot)
                     return ID if tc else NC
             if em >= 1.18 * pm:
-                ot = brk(at, av, pm, em, wbk(sm, jf, lv))
-                lr = lroot(at, sm, jf, lv, bl, em) if rr(at, sm, ot) >= 1.10 or not conf(at, ot) else None
-                if lr is not None and lr < ot and ot - lr <= 45:
+                ot = brk(at, av, pm, em, wbk(sm, jf, lv), 0.25)
+                lr = None
+                if rr(at, sm, ot) >= 1.10 or not conf(at, ot):
+                    lr = lroot(at, sm, jf, lv, bl, em)
+                    mr = mroot(at, sm, jf, lv, bl, em, ot, lr)
+                    if mr is not None:
+                        mo, msc, asc, osc = mr
+                        if mo > ot:
+                            if mo - ot <= 12 and osc is not None and msc <= 0.85 * osc and conf(at, mo):
+                                lr = mo
+                            else:
+                                lr = None
+                        elif not (lr is not None and asc is not None and mo < lr - 10 and msc > 0.85 * asc):
+                            lr = mo
+                if lr is not None and lr > ot:
+                    ot = lr
+                elif lr is not None and lr < ot and ot - lr <= 45:
                     lr = max(lr, at[0])
                     if conf(at, lr) or not conf(at, ot):
                         ot = lr
-                if tc and otail(at, sm, lv, ot, run[1], run[2]):
+                if not conf(at, ot) and not tc and em >= 1.30 * pm:
+                    rs = conf_rescue(at, ot)
+                    if rs is not None:
+                        ot = rs
+                if tc and otail(at, sm, bl, ot, run[1], run[2]):
                     return ID
                 if not conf(at, ot):
                     return ID if tc else NC
